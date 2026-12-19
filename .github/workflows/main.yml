@@ -23,7 +23,7 @@ jobs:
           "$TOOLCHAIN/aarch64-linux-android29-clang" \
             -shared -fPIC -O2 -nostdlib -ffreestanding -fno-stack-protector \
             -I. -L. \
-            -Wl,-z,max-page-size=16384 -Wl,-soname,libmenyoo.so \
+            -Wl,-z,max-page-size=16384 -Wl,--allow-multiple-definition -Wl,-soname,libmenyoo.so \
             menyoo.c logstub.c stubs.c -lc -llog -ldl \
             -o libmenyoo.so
 
