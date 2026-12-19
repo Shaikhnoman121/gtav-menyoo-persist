@@ -1,8 +1,7 @@
-// veh_persist.c - Fast proximity auto-spawn (no 8-cap, no 1.2s trickle)
+// veh_persist.c - Fast proximity auto-spawn (guarded against hangs/crashes)
 #define VP_MAX          32
 #define VP_SPAWN_DIST   140.0f
 #define VP_DESPAWN_DIST 230.0f
-#define VP_SET_COORDS   0x15a31d0 // libgtav SET_ENTITY_COORDS offset (verify if 2.17 shifted)
 
 typedef struct {
     char name[48];
@@ -17,6 +16,7 @@ static int vp_n = 0, vp_loaded = 0, vp_sel = 0;
 static int vp_prox_on = 1;
 static int vp_q[VP_MAX], vp_q_head = 0, vp_q_tail = 0;
 static int vp_cur_slot = -1, vp_stream_t0 = 0, vp_boot_t = 0;
+static int vp_tick_guard = 0;
 
 static float vp_strtof(const char *s, char **endp) {
     while (*s == ' ' || *s == '\t') s++;
@@ -67,17 +67,27 @@ static float vp_d2(V3 a, float x, float y, float z) {
     return dx * dx + dy * dy + dz * dz;
 }
 
+static int vp_gar_dir(char *out, size_t n) {
+    out[0] = 0;
+    gar_dir(out, n);
+    return out[0] != 0;
+}
+
 static void vp_idx_path(char *out, size_t n) {
     char d[400];
-    gar_dir(d, sizeof d);
+    if (!vp_gar_dir(d, sizeof d)) { out[0] = 0; return; }
     snprintf(out, n, "%s/persistent_index.txt", d);
 }
 
 static void vp_save_idx(void) {
     char d[400], p[600];
-    gar_dir(d, sizeof d);
-    mkdir(mm_dir(), 0777); mkdir(g_dir, 0777); mkdir(d, 0777);
+    if (!vp_gar_dir(d, sizeof d)) return;
+    const char *md = mm_dir();
+    if (md && *md) mkdir(md, 0777);
+    if (g_dir && *g_dir) mkdir(g_dir, 0777);
+    mkdir(d, 0777);
     vp_idx_path(p, sizeof p);
+    if (!p[0]) return;
     FILE *f = fopen(p, "w");
     if (!f) return;
     for (int i = 0; i < vp_n; i++) {
@@ -92,6 +102,7 @@ static void vp_load_idx(void) {
     if (vp_loaded) return;
     vp_loaded = 1; vp_n = 0;
     char p[600]; vp_idx_path(p, sizeof p);
+    if (!p[0]) return;
     FILE *f = fopen(p, "r");
     if (!f) return;
     char line[320];
@@ -100,6 +111,7 @@ static void vp_load_idx(void) {
         char *p1 = strchr(line, '|'); if (!p1) continue; *p1++ = 0;
         VP_Entry e = {0};
         e.hash = vp_strtou32(line);
+        if (!e.hash) continue;
 
         char *t = p1, *end;
         e.x = vp_strtof(t, &end); if (end == t || *end != '|') continue; t = end + 1;
@@ -117,7 +129,7 @@ static void vp_load_idx(void) {
 
 static void vp_clean_name(const char *src, char *dst, size_t n) {
     size_t k = 0;
-    for (; *src && k + 1 < n; src++) {
+    for (; src && *src && k + 1 < n; src++) {
         char c = *src;
         if (c == '/' || c == '\\' || c == '|' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>') c = '_';
         dst[k++] = c;
@@ -139,7 +151,7 @@ static int vp_in_queue(int idx) {
 }
 
 static void vp_enqueue(int idx) {
-    if (vp_in_queue(idx)) return;
+    if (idx < 0 || idx >= vp_n || vp_in_queue(idx)) return;
     if (vp_q_tail >= VP_MAX) {
         int cnt = vp_q_tail - vp_q_head;
         for (int i = 0; i < cnt; i++) vp_q[i] = vp_q[vp_q_head + i];
@@ -178,7 +190,7 @@ static void vp_kb_rename(const char *s) {
     if (vp_sel < 0 || vp_sel >= vp_n || !vp_list[vp_sel].active) return;
     char clean[48], d[400], op[600], np[600];
     vp_clean_name(s, clean, sizeof clean);
-    gar_dir(d, sizeof d);
+    if (!vp_gar_dir(d, sizeof d)) return;
     snprintf(op, sizeof op, "%s/vp_%s.xml", d, vp_list[vp_sel].name);
     snprintf(np, sizeof np, "%s/vp_%s.xml", d, clean);
     rename(op, np);
@@ -191,9 +203,10 @@ static void vp_unsave(int idx) {
     if (idx < 0 || idx >= vp_n || !vp_list[idx].active) return;
     if (vp_list[idx].entity && N1(N_DOES_ENTITY_EXIST, vp_list[idx].entity)) delete_vehicle(vp_list[idx].entity);
     char d[400], p[600];
-    gar_dir(d, sizeof d);
-    snprintf(p, sizeof p, "%s/vp_%s.xml", d, vp_list[idx].name);
-    remove(p);
+    if (vp_gar_dir(d, sizeof d)) {
+        snprintf(p, sizeof p, "%s/vp_%s.xml", d, vp_list[idx].name);
+        remove(p);
+    }
     vp_list[idx].entity = 0;
     vp_list[idx].active = 0;
     vp_save_idx();
@@ -201,14 +214,19 @@ static void vp_unsave(int idx) {
 }
 
 static void vp_spawn_now(int idx) {
+    if (idx < 0 || idx >= vp_n) return;
     VP_Entry *e = &vp_list[idx];
+    if (!e->active || !e->hash) return;
+
     pi(0, (int)e->hash); pf(1, e->x); pf(2, e->y); pf(3, e->z); pf(4, e->h); pi(5, 0); pi(6, 1); pi(7, 0);
     callN(N_CREATE_VEHICLE, 8);
     int veh = ri();
     if (!veh || !N1(N_DOES_ENTITY_EXIST, veh)) return;
 
+#ifdef N_SET_ENTITY_COORDS
     pi(0, veh); pf(1, e->x); pf(2, e->y); pf(3, e->z); pi(4, 0); pi(5, 0); pi(6, 0); pi(7, 1);
-    callN(VP_SET_COORDS, 8);
+    callN(N_SET_ENTITY_COORDS, 8);
+#endif
     N1i1f(N_SET_ENTITY_HEADING, veh, e->h);
     N1i1f(N_SET_VEHICLE_ON_GROUND_PROPERLY, veh, 5.0f);
     set_mission(veh);
@@ -217,9 +235,10 @@ static void vp_spawn_now(int idx) {
     N2(N_SET_VEHICLE_NEEDS_TO_BE_HOTWIRED, veh, 0);
 
     char d[400], path[600];
-    gar_dir(d, sizeof d);
-    snprintf(path, sizeof path, "%s/vp_%s.xml", d, e->name);
-    if (load_file(path)) apply_xml(veh, xml_buf);
+    if (vp_gar_dir(d, sizeof d)) {
+        snprintf(path, sizeof path, "%s/vp_%s.xml", d, e->name);
+        if (load_file(path) && xml_buf[0]) apply_xml(veh, xml_buf);
+    }
     fix_vehicle(veh);
     N1(N_SET_MODEL_AS_NO_LONGER_NEEDED, (int)e->hash);
     e->entity = veh;
@@ -271,19 +290,23 @@ static void sub_vp_main(void) {
 void vp_root_entry(void) { m_sub("Vehicle Persistence", sub_vp_main); }
 
 void veh_persist_tick(int now) {
-    vp_load_idx();
+    if (vp_tick_guard) return;
+    vp_tick_guard = 1;
+
     if (!vp_boot_t) vp_boot_t = now;
-    if (now - vp_boot_t < 8000 || !vp_prox_on) return;
+    if (now - vp_boot_t < 12000 || !vp_prox_on) { vp_tick_guard = 0; return; }
+
+    vp_load_idx();
+    if (vp_n <= 0) { vp_tick_guard = 0; return; }
 
     int ped = player_ped();
-    if (!ped || !N1(N_DOES_ENTITY_EXIST, ped)) return;
+    if (!ped || !N1(N_DOES_ENTITY_EXIST, ped)) { vp_tick_guard = 0; return; }
     int cur_veh = player_veh();
     V3 ppos = ent_coords(ped);
 
-    // 1. Scan all saved vehicles: enqueue all nearby, despawn all far
     for (int i = 0; i < vp_n; i++) {
         VP_Entry *e = &vp_list[i];
-        if (!e->active) continue;
+        if (!e->active || !e->hash) continue;
         if (e->entity && !N1(N_DOES_ENTITY_EXIST, e->entity)) e->entity = 0;
 
         float d2 = vp_d2(ppos, e->x, e->y, e->z);
@@ -295,14 +318,7 @@ void veh_persist_tick(int now) {
         }
     }
 
-    // 2. Drain queue immediately without extra wait between cars
-    if (vp_cur_slot < 0 && vp_q_head < vp_q_tail) {
-        vp_cur_slot = vp_q[vp_q_head++];
-        vp_stream_t0 = now;
-        N1(N_REQUEST_MODEL, (int)vp_list[vp_cur_slot].hash);
-    }
-
-    if (vp_cur_slot >= 0) {
+    if (vp_cur_slot >= 0 && vp_cur_slot < vp_n) {
         VP_Entry *se = &vp_list[vp_cur_slot];
         if (!se->active || se->entity) {
             vp_cur_slot = -1;
@@ -314,4 +330,15 @@ void veh_persist_tick(int now) {
             vp_cur_slot = -1;
         }
     }
+
+    if (vp_cur_slot < 0 && vp_q_head < vp_q_tail) {
+        int next = vp_q[vp_q_head++];
+        if (next >= 0 && next < vp_n && vp_list[next].active && !vp_list[next].entity) {
+            vp_cur_slot = next;
+            vp_stream_t0 = now;
+            N1(N_REQUEST_MODEL, (int)vp_list[next].hash);
+        }
+    }
+
+    vp_tick_guard = 0;
 }
