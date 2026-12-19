@@ -18,6 +18,50 @@ static int vp_prox_on = 1;
 static int vp_q[VP_MAX], vp_q_head = 0, vp_q_tail = 0;
 static int vp_cur_slot = -1, vp_stream_t0 = 0, vp_boot_t = 0;
 
+static float vp_strtof(const char *s, char **endp) {
+    while (*s == ' ' || *s == '\t') s++;
+    int neg = 0;
+    if (*s == '-') { neg = 1; s++; }
+    else if (*s == '+') s++;
+    double val = 0.0;
+    const char *start = s;
+    while (*s >= '0' && *s <= '9') { val = val * 10.0 + (*s - '0'); s++; }
+    if (*s == '.') {
+        s++;
+        double frac = 0.1;
+        while (*s >= '0' && *s <= '9') { val += (*s - '0') * frac; frac *= 0.1; s++; }
+    }
+    if (*s == 'e' || *s == 'E') {
+        s++;
+        int eneg = 0, expv = 0;
+        if (*s == '-') { eneg = 1; s++; }
+        else if (*s == '+') s++;
+        while (*s >= '0' && *s <= '9') { expv = expv * 10 + (*s - '0'); s++; }
+        double p = 1.0;
+        for (int i = 0; i < expv; i++) p *= 10.0;
+        val = eneg ? (val / p) : (val * p);
+    }
+    if (endp) *endp = (s == start) ? (char *)start : (char *)s;
+    return (float)(neg ? -val : val);
+}
+
+static u32 vp_strtou32(const char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    u32 v = 0;
+    while (*s >= '0' && *s <= '9') { v = v * 10u + (u32)(*s - '0'); s++; }
+    return v;
+}
+
+static int vp_icmp(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+        char cb = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+        if (ca != cb) return (int)(u8)ca - (int)(u8)cb;
+        a++; b++;
+    }
+    return (int)(u8)*a - (int)(u8)*b;
+}
+
 static float vp_d2(V3 a, float x, float y, float z) {
     float dx = a.x - x, dy = a.y - y, dz = a.z - z;
     return dx * dx + dy * dy + dz * dz;
@@ -55,10 +99,15 @@ static void vp_load_idx(void) {
         char *nl = strchr(line, '\n'); if (nl) *nl = 0;
         char *p1 = strchr(line, '|'); if (!p1) continue; *p1++ = 0;
         VP_Entry e = {0};
-        e.hash = (u32)strtoul(line, 0, 10);
-        if (sscanf(p1, "%f|%f|%f|%f|", &e.x, &e.y, &e.z, &e.h) != 4) continue;
-        int bars = 0; char *nm = p1;
-        while (*nm && bars < 4) { if (*nm == '|') bars++; nm++; }
+        e.hash = vp_strtou32(line);
+
+        char *t = p1, *end;
+        e.x = vp_strtof(t, &end); if (end == t || *end != '|') continue; t = end + 1;
+        e.y = vp_strtof(t, &end); if (end == t || *end != '|') continue; t = end + 1;
+        e.z = vp_strtof(t, &end); if (end == t || *end != '|') continue; t = end + 1;
+        e.h = vp_strtof(t, &end); if (end == t || *end != '|') continue;
+
+        const char *nm = end + 1;
         snprintf(e.name, sizeof e.name, "%s", *nm ? nm : "veh");
         e.active = 1;
         vp_list[vp_n++] = e;
@@ -79,7 +128,7 @@ static void vp_clean_name(const char *src, char *dst, size_t n) {
 
 static int vp_find(const char *name) {
     for (int i = 0; i < vp_n; i++)
-        if (vp_list[i].active && !strcasecmp(vp_list[i].name, name)) return i;
+        if (vp_list[i].active && !vp_icmp(vp_list[i].name, name)) return i;
     return -1;
 }
 
