@@ -1,0 +1,33 @@
+name: Build libmenyoo.so
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-ndk@v2
+        with:
+          ndk-version: r26d
+
+      - name: Compile libmenyoo.so (ARM64)
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$TOOLCHAIN/aarch64-linux-android29-clang" \
+            -shared -fPIC -O2 -nostdlib -ffreestanding -fno-stack-protector \
+            -I. -L. \
+            -Wl,-z,max-page-size=16384 -Wl,-soname,libmenyoo.so \
+            menyoo.c logstub.c stubs.c -lc -llog -ldl \
+            -o libmenyoo.so
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmenyoo-arm64
+          path: libmenyoo.so
